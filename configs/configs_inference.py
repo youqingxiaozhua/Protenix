@@ -31,5 +31,5 @@ inference_configs = {
     "input_json_path": RequiredValue(str),
     "load_checkpoint_dir": os.path.join(code_directory, "./release_data/checkpoint/"),
     "num_workers": 16,
-    "use_msa": True,
+    "use_msa": False,
 }
