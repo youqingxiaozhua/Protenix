@@ -15,8 +15,22 @@
 # pylint: disable=C0114,C0301
 import os
 from copy import deepcopy
+from pathlib import Path
 
 from protenix.config.extend_types import GlobalConfigValue, ListValue
+
+PROTENIX_ROOT_DIR = os.environ.get("PROTENIX_ROOT_DIR", str(Path.home()))
+CODE_DIRECTORY = Path(__file__).resolve().parent.parent
+RELEASE_DATA_CACHE_DIR = CODE_DIRECTORY / "release_data" / "ccd_cache"
+
+
+def _use_local_release_data_if_missing(default_path: Path, *candidates: Path) -> str:
+    if default_path.exists():
+        return str(default_path)
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return str(default_path)
 
 default_test_configs = {
     "sampler_configs": {
@@ -121,61 +135,20 @@ default_weighted_pdb_configs = {
     },
 }
 
-DATA_ROOT_DIR = "/projects/ml/fangleixue/protenix/"
-
-# Use CCD cache created by scripts/gen_ccd_cache.py priority. (without date in filename)
-# See: docs/prepare_data.md
-CCD_COMPONENTS_FILE_PATH = os.path.join(DATA_ROOT_DIR, "components.cif")
-CCD_COMPONENTS_RDKIT_MOL_FILE_PATH = os.path.join(
-    DATA_ROOT_DIR, "components.cif.rdkit_mol.pkl"
+CCD_COMPONENTS_FILE = _use_local_release_data_if_missing(
+    Path(PROTENIX_ROOT_DIR) / "common" / "components.cif",
+    RELEASE_DATA_CACHE_DIR / "components.cif",
+    RELEASE_DATA_CACHE_DIR / "components.v20240608.cif",
 )
-PDB_CLUSTER_FILE_PATH = os.path.join(DATA_ROOT_DIR, "clusters-by-entity-40.txt")
-
-if (not os.path.exists(CCD_COMPONENTS_FILE_PATH)) or (
-    not os.path.exists(CCD_COMPONENTS_RDKIT_MOL_FILE_PATH)
-):
-    CCD_COMPONENTS_FILE_PATH = os.path.join(DATA_ROOT_DIR, "components.v20240608.cif")
-    CCD_COMPONENTS_RDKIT_MOL_FILE_PATH = os.path.join(
-        DATA_ROOT_DIR, "components.v20240608.cif.rdkit_mol.pkl"
-    )
-
-
-# This is a patch in inference stage for users that do not have root permission.
-# If you run
-# ```
-# bash inference_demo.sh
-# ```
-# or
-# ```
-# protenix predict --input examples/example.json --out_dir  ./output
-# ````
-# The checkpoint and the data cache will be downloaded to the current code directory.
-if (
-    (not os.path.exists(CCD_COMPONENTS_FILE_PATH))
-    or (not os.path.exists(CCD_COMPONENTS_RDKIT_MOL_FILE_PATH))
-    or (not os.path.exists(PDB_CLUSTER_FILE_PATH))
-):
-    print("Try to find the ccd cache data in the code directory for inference.")
-    current_file_path = os.path.abspath(__file__)
-    current_directory = os.path.dirname(current_file_path)
-    code_directory = os.path.dirname(current_directory)
-
-    data_cache_dir = os.path.join(code_directory, "release_data/ccd_cache")
-    CCD_COMPONENTS_FILE_PATH = os.path.join(data_cache_dir, "components.cif")
-    CCD_COMPONENTS_RDKIT_MOL_FILE_PATH = os.path.join(
-        data_cache_dir, "components.cif.rdkit_mol.pkl"
-    )
-    PDB_CLUSTER_FILE_PATH = os.path.join(data_cache_dir, "clusters-by-entity-40.txt")
-    if (not os.path.exists(CCD_COMPONENTS_FILE_PATH)) or (
-        not os.path.exists(CCD_COMPONENTS_RDKIT_MOL_FILE_PATH)
-    ):
-
-        CCD_COMPONENTS_FILE_PATH = os.path.join(
-            data_cache_dir, "components.v20240608.cif"
-        )
-        CCD_COMPONENTS_RDKIT_MOL_FILE_PATH = os.path.join(
-            data_cache_dir, "components.v20240608.cif.rdkit_mol.pkl"
-        )
+CCD_COMPONENTS_RDKIT_MOL_FILE = _use_local_release_data_if_missing(
+    Path(PROTENIX_ROOT_DIR) / "common" / "components.cif.rdkit_mol.pkl",
+    RELEASE_DATA_CACHE_DIR / "components.cif.rdkit_mol.pkl",
+    RELEASE_DATA_CACHE_DIR / "components.v20240608.cif.rdkit_mol.pkl",
+)
+PDB_CLUSTER_FILE = _use_local_release_data_if_missing(
+    Path(PROTENIX_ROOT_DIR) / "common" / "clusters-by-entity-40.txt",
+    RELEASE_DATA_CACHE_DIR / "clusters-by-entity-40.txt",
+)
 
 data_configs = {
     "num_dl_workers": 16,
@@ -188,13 +161,62 @@ data_configs = {
         "sampler_type": "weighted",
     },
     "test_sets": ListValue(["recentPDB_1536_sample384_0925"]),
+    # NOTE:
+    # `weightedPDB_before2109_wopb_nometalc_0925` is compatible with the `2024.05.22` data version
+    # downloaded via `scripts/database/download_protenix_data.sh`.
+    # `weightedPDB_before250701_v20260101` and `weightedPDB_before210930_v20260101` are compatible
+    # with the `2026.01.01` data version.
     "weightedPDB_before2109_wopb_nometalc_0925": {
         "base_info": {
-            "mmcif_dir": os.path.join(DATA_ROOT_DIR, "mmcif"),
-            "bioassembly_dict_dir": os.path.join(DATA_ROOT_DIR, "mmcif_bioassembly"),
+            "mmcif_dir": os.path.join(PROTENIX_ROOT_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                PROTENIX_ROOT_DIR, "mmcif_bioassembly"
+            ),
             "indices_fpath": os.path.join(
-                DATA_ROOT_DIR,
+                PROTENIX_ROOT_DIR,
                 "indices/weightedPDB_indices_before_2021-09-30_wo_posebusters_resolution_below_9.csv.gz",
+            ),
+            "pdb_list": "",
+            "random_sample_if_failed": True,
+            "max_n_token": -1,  # can be used for removing data with too many tokens.
+            "use_reference_chains_only": False,
+            "exclusion": {  # do not sample the data based on ions.
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_weighted_pdb_configs),
+    },
+    "weightedPDB_before250701_v20260101": {
+        "base_info": {
+            "mmcif_dir": os.path.join(PROTENIX_ROOT_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                PROTENIX_ROOT_DIR, "mmcif_bioassembly"
+            ),
+            "indices_fpath": os.path.join(
+                PROTENIX_ROOT_DIR,
+                "indices/indices_20260107-20chains_before_2025-07-01_res4.5.csv.gz",
+            ),
+            "pdb_list": "",
+            "random_sample_if_failed": True,
+            "max_n_token": -1,  # can be used for removing data with too many tokens.
+            "use_reference_chains_only": False,
+            "exclusion": {  # do not sample the data based on ions.
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_weighted_pdb_configs),
+    },
+    "weightedPDB_before210930_v20260101": {
+        "base_info": {
+            "mmcif_dir": os.path.join(PROTENIX_ROOT_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                PROTENIX_ROOT_DIR, "mmcif_bioassembly"
+            ),
+            "indices_fpath": os.path.join(
+                PROTENIX_ROOT_DIR,
+                "indices/indices_20260107-20chains_before_2021-09-30_res4.5.csv.gz",
             ),
             "pdb_list": "",
             "random_sample_if_failed": True,
@@ -209,15 +231,15 @@ data_configs = {
     },
     "recentPDB_1536_sample384_0925": {
         "base_info": {
-            "mmcif_dir": os.path.join(DATA_ROOT_DIR, "mmcif"),
+            "mmcif_dir": os.path.join(PROTENIX_ROOT_DIR, "mmcif"),
             "bioassembly_dict_dir": os.path.join(
-                DATA_ROOT_DIR, "recentPDB_bioassembly"
+                PROTENIX_ROOT_DIR, "recentPDB_bioassembly"
             ),
             "indices_fpath": os.path.join(
-                DATA_ROOT_DIR, "indices/recentPDB_low_homology_maxtoken1536.csv"
+                PROTENIX_ROOT_DIR, "indices/recentPDB_low_homology_maxtoken1536.csv"
             ),
             "pdb_list": os.path.join(
-                DATA_ROOT_DIR,
+                PROTENIX_ROOT_DIR,
                 "indices/recentPDB_low_homology_maxtoken1024_sample384_pdb_id.txt",
             ),
             "max_n_token": GlobalConfigValue("test_max_n_token"),  # filter data
@@ -229,12 +251,12 @@ data_configs = {
     },
     "posebusters_0925": {
         "base_info": {
-            "mmcif_dir": os.path.join(DATA_ROOT_DIR, "posebusters_mmcif"),
+            "mmcif_dir": os.path.join(PROTENIX_ROOT_DIR, "posebusters_mmcif"),
             "bioassembly_dict_dir": os.path.join(
-                DATA_ROOT_DIR, "posebusters_bioassembly"
+                PROTENIX_ROOT_DIR, "posebusters_bioassembly"
             ),
             "indices_fpath": os.path.join(
-                DATA_ROOT_DIR, "indices/posebusters_indices_mainchain_interface.csv"
+                PROTENIX_ROOT_DIR, "indices/posebusters_indices_mainchain_interface.csv"
             ),
             "pdb_list": "",
             "find_pocket": True,
@@ -244,22 +266,27 @@ data_configs = {
         **deepcopy(default_test_configs),
     },
     "msa": {
-        "enable": True,
-        "enable_rna_msa": False,
-        "prot": {
-            "pairing_db": "uniref100",
-            "non_pairing_db": "mmseqs_other",
-            "pdb_mmseqs_dir": os.path.join(DATA_ROOT_DIR, "mmcif_msa"),
-            "seq_to_pdb_idx_path": os.path.join(DATA_ROOT_DIR, "seq_to_pdb_index.json"),
-            "indexing_method": "sequence",
-        },
-        "rna": {
-            "seq_to_pdb_idx_path": "",
-            "rna_msa_dir": "",
-            "indexing_method": "sequence",
-        },
-        "strategy": "random",
-        "merge_method": "dense_max",
+        "enable_prot_msa": True,
+        "prot_seq_or_filename_to_msadir_jsons": ListValue(
+            [os.path.join(PROTENIX_ROOT_DIR, "common/seq_to_pdb_index.json")]
+        ),
+        "prot_msadir_raw_paths": ListValue(
+            [os.path.join(PROTENIX_ROOT_DIR, "mmcif_msa_template")]
+        ),
+        "prot_pairing_dbs": ListValue(["pairing"]),
+        "prot_non_pairing_dbs": ListValue(
+            ["pairing-non_pairing"]
+        ),  # Separated by "-", "pairing-non_pairing" means both pairing and non_pairing are used as non_pairing,
+        # with pairing used first.
+        "prot_indexing_methods": ListValue(["sequence"]),
+        "enable_rna_msa": True,  # enable rna msa
+        "rna_seq_or_filename_to_msadir_jsons": ListValue(
+            [os.path.join(PROTENIX_ROOT_DIR, "rna_msa/rna_sequence_to_pdb_chains.json")]
+        ),
+        "rna_msadir_raw_paths": ListValue(
+            [os.path.join(PROTENIX_ROOT_DIR, "rna_msa/msas")]
+        ),
+        "rna_indexing_methods": ListValue(["sequence"]),
         "min_size": {
             "train": 1,
             "test": 1,
@@ -274,9 +301,29 @@ data_configs = {
         },
     },
     "template": {
-        "enable": False,
+        "enable_prot_template": True,
+        "template_dropout_rate": 0.0,
+        "prot_template_mmcif_dir": os.path.join(PROTENIX_ROOT_DIR, "mmcif"),
+        "prot_template_cache_dir": "",
+        "prot_template_raw_paths": ListValue(
+            [os.path.join(PROTENIX_ROOT_DIR, "mmcif_msa_template")]
+        ),
+        "prot_seq_or_filename_to_templatedir_jsons": ListValue(
+            [os.path.join(PROTENIX_ROOT_DIR, "common/seq_to_pdb_index.json")]
+        ),
+        "prot_indexing_methods": ListValue(["sequence"]),
+        "release_dates_path": os.path.join(
+            PROTENIX_ROOT_DIR, "common/release_date_cache.json"
+        ),
+        "obsolete_pdbs_path": os.path.join(
+            PROTENIX_ROOT_DIR, "common/obsolete_to_successor.json"
+        ),
+        "kalign_binary_path": "/usr/bin/kalign",  # apt-get install kalign
     },
-    "ccd_components_file": CCD_COMPONENTS_FILE_PATH,
-    "ccd_components_rdkit_mol_file": CCD_COMPONENTS_RDKIT_MOL_FILE_PATH,
-    "pdb_cluster_file": PDB_CLUSTER_FILE_PATH,
+    "ccd_components_file": CCD_COMPONENTS_FILE,
+    "ccd_components_rdkit_mol_file": CCD_COMPONENTS_RDKIT_MOL_FILE,
+    "obsolete_release_data_csv": os.path.join(
+        PROTENIX_ROOT_DIR, "common/obsolete_release_date.csv"
+    ),
+    "pdb_cluster_file": PDB_CLUSTER_FILE,
 }

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from functools import partial
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -23,23 +23,34 @@ from protenix.model.modules.primitives import (
     AdaptiveLayerNorm,
     Attention,
     BiasInitLinear,
+    broadcast_token_to_local_atom_pair,
     DropPath,
     LinearNoBias,
-    broadcast_token_to_local_atom_pair,
     rearrange_qk_to_dense_trunk,
 )
+from protenix.model.triangular.layers import LayerNorm
 from protenix.model.utils import (
     aggregate_atom_to_token,
     broadcast_token_to_atom,
+    checkpoint_blocks,
     permute_final_dims,
 )
-from protenix.openfold_local.model.primitives import LayerNorm
-from protenix.openfold_local.utils.checkpointing import checkpoint_blocks
 
 
 class AttentionPairBias(nn.Module):
     """
     Implements Algorithm 24 in AF3
+
+    Args:
+        has_s (bool, optional):  whether s is None as stated in Algorithm 24 Line1. Defaults to True.
+        create_offset_ln_z (bool, optional): the value of create_offset for the LayerNorm applied to z. Defaults to False.
+        n_heads (int, optional): number of attention-like head in AttentionPairBias. Defaults to 16.
+        c_a (int, optional): the embedding dim of a(single feature aggregated atom info). Defaults to 768.
+        c_s (int, optional):  hidden dim [for single embedding]. Defaults to 384.
+        c_z (int, optional): hidden dim [for pair embedding]. Defaults to 128.
+        biasinit (float, optional): biasinit for BiasInitLinear. Defaults to -2.0.
+        cross_attention_mode (bool, optional): If cross_attention_model = True, the adaptive layernorm will be applied
+            to query and key/value seperately. Defaults to False.
     """
 
     def __init__(
@@ -52,28 +63,13 @@ class AttentionPairBias(nn.Module):
         c_z: int = 128,
         biasinit: float = -2.0,
         cross_attention_mode: bool = False,
-        use_efficient_implementation: bool = False,
     ) -> None:
-        """
-        Args:
-            has_s (bool, optional):  whether s is None as stated in Algorithm 24 Line1. Defaults to True.
-            create_offset_ln_z (bool, optional): the value of create_offset for the LayerNorm applied to z. Defaults to False.
-            n_heads (int, optional): number of attention-like head in AttentionPairBias. Defaults to 16.
-            c_a (int, optional): the embedding dim of a(single feature aggregated atom info). Defaults to 768.
-            c_s (int, optional):  hidden dim [for single embedding]. Defaults to 384.
-            c_z (int, optional): hidden dim [for pair embedding]. Defaults to 128.
-            biasinit (float, optional): biasinit for BiasInitLinear. Defaults to -2.0.
-            cross_attention_mode (bool, optional): If cross_attention_model = True, the adaptive layernorm will be applied
-                to query and key/value seperately.
-            use_efficient_implementation (bool): whether to use the torch.nn.functional.scaled_dot_product_attention, Defaults to False.
-        """
         super(AttentionPairBias, self).__init__()
         assert c_a % n_heads == 0
         self.n_heads = n_heads
         self.has_s = has_s
         self.create_offset_ln_z = create_offset_ln_z
         self.cross_attention_mode = cross_attention_mode
-        self.use_efficient_implementation = use_efficient_implementation
         if has_s:
             # Line2
             self.layernorm_a = AdaptiveLayerNorm(c_a=c_a, c_s=c_s)
@@ -95,7 +91,6 @@ class AttentionPairBias(nn.Module):
             gating=True,
             q_linear_bias=True,
             local_attention_method=self.local_attention_method,
-            use_efficient_implementation=self.use_efficient_implementation,
             zero_init=not self.has_s,  # Adaptive zero init
         )
         self.layernorm_z = LayerNorm(c_z, create_offset=self.create_offset_ln_z)
@@ -167,6 +162,7 @@ class AttentionPairBias(nn.Module):
         kv: torch.Tensor,
         z: torch.Tensor,
         inplace_safe: bool = False,
+        enable_efficient_fusion: bool = False,
     ) -> torch.Tensor:
         """Used by Algorithm 7/20
 
@@ -178,6 +174,7 @@ class AttentionPairBias(nn.Module):
             z (torch.Tensor): pair embedding, used for computing pair bias.
                 [..., N_token, N_token, c_z]
             inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
+            enable_efficient_fusion (bool): Whether to enable efficient fusion of bias calculation in attention to speed up. Defaults to False. (Alg 24)
 
         Returns:
             torch.Tensor: the updated a from AttentionPairBias
@@ -185,8 +182,16 @@ class AttentionPairBias(nn.Module):
         """
 
         # Multi-head attention bias
-        bias = self.linear_nobias_z(self.layernorm_z(z))
-        bias = permute_final_dims(bias, [2, 0, 1])  # [..., n_heads, N_token, N_token]
+        if enable_efficient_fusion:
+            weight = (self.linear_nobias_z.weight * self.layernorm_z.weight[None, :])[
+                :, :, None, None
+            ]
+            bias = F.conv2d(z, weight)
+        else:
+            bias = self.linear_nobias_z(self.layernorm_z(z))
+            bias = permute_final_dims(
+                bias, [2, 0, 1]
+            )  # [..., n_heads, N_token, N_token]
 
         # Line 11: Multi-head attention with attention bias & gating (and optionally local attention)
         q = self.attention(q_x=q, kv_x=kv, attn_bias=bias, inplace_safe=inplace_safe)
@@ -202,6 +207,7 @@ class AttentionPairBias(nn.Module):
         n_keys: Optional[int] = None,
         inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
+        enable_efficient_fusion: bool = False,
     ) -> torch.Tensor:
         """Details are given in local_forward and standard_forward"""
         # Input projections
@@ -235,6 +241,7 @@ class AttentionPairBias(nn.Module):
                 kv if self.cross_attention_mode else a,
                 z,
                 inplace_safe=inplace_safe,
+                enable_efficient_fusion=enable_efficient_fusion,
             )
 
         # Output projection (from adaLN-Zero [27])
@@ -250,6 +257,15 @@ class AttentionPairBias(nn.Module):
 class DiffusionTransformerBlock(nn.Module):
     """
     Implements Algorithm 23[Line2-Line3] in AF3
+
+    Args:
+        c_a (int): single embedding dimension.
+        c_s (int): single embedding dimension.
+        c_z (int): pair embedding dimension.
+        n_heads (int): number of heads for DiffusionTransformerBlock.
+        biasinit (float, optional): bias initialization value. Defaults to -2.0.
+        drop_path_rate (float, optional): drop path rate. Defaults to 0.0.
+        cross_attention_mode (bool, optional): whether to use cross attention. Defaults to False.
     """
 
     def __init__(
@@ -261,15 +277,7 @@ class DiffusionTransformerBlock(nn.Module):
         biasinit: float = -2.0,
         drop_path_rate: float = 0.0,
         cross_attention_mode: bool = False,
-        use_efficient_implementation: bool = False,
     ) -> None:
-        """
-        Args:
-            c_a (int, optional): single embedding dimension.
-            c_s (int, optional): single embedding dimension.
-            c_z (int, optional): pair embedding dimension.
-            n_heads (int, optional): number of heads for DiffusionTransformerBlock.
-        """
         super(DiffusionTransformerBlock, self).__init__()
         self.n_heads = n_heads
         self.c_a = c_a
@@ -284,7 +292,6 @@ class DiffusionTransformerBlock(nn.Module):
             c_z=c_z,
             biasinit=biasinit,
             cross_attention_mode=cross_attention_mode,
-            use_efficient_implementation=use_efficient_implementation,
         )
         self.conditioned_transition_block = ConditionedTransitionBlock(
             n=2, c_a=c_a, c_s=c_s, biasinit=biasinit
@@ -302,7 +309,8 @@ class DiffusionTransformerBlock(nn.Module):
         n_keys: Optional[int] = None,
         inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
-    ) -> torch.Tensor:
+        enable_efficient_fusion: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
             a (torch.Tensor): the single feature aggregate per-atom representation
@@ -315,10 +323,13 @@ class DiffusionTransformerBlock(nn.Module):
             n_keys (int, optional): local window size of key tensor. Defaults to None.
             inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
+            enable_efficient_fusion (bool): Whether to enable efficient fusion of bias calculation in attention to speed up. Defaults to False. (Alg 24)
 
         Returns:
-            torch.Tensor: the output of DiffusionTransformerBlock
-                [..., N, c_a]
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                - out_a: the output of DiffusionTransformerBlock [..., N, c_a]
+                - s: the single embedding [..., N, c_s]
+                - z: the pair embedding
         """
         attn_out = self.drop_path(
             self.attention_pair_bias(
@@ -329,6 +340,7 @@ class DiffusionTransformerBlock(nn.Module):
                 n_keys=n_keys,
                 inplace_safe=inplace_safe,
                 chunk_size=chunk_size,
+                enable_efficient_fusion=enable_efficient_fusion,
             )
         )
         if inplace_safe:
@@ -344,6 +356,16 @@ class DiffusionTransformerBlock(nn.Module):
 class DiffusionTransformer(nn.Module):
     """
     Implements Algorithm 23 in AF3
+
+    Args:
+        c_a (int): single embedding dimension.
+        c_s (int): single embedding dimension.
+        c_z (int): pair embedding dimension.
+        n_blocks (int): number of blocks in DiffusionTransformer.
+        n_heads (int): number of heads in attention.
+        cross_attention_mode (bool, optional): whether to use cross attention. Defaults to False.
+        drop_path_rate (float, optional): drop skip connection path rate. Defaults to 0.0.
+        blocks_per_ckpt (int, optional): number of DiffusionTransformer blocks in each activation checkpoint. Defaults to None.
     """
 
     def __init__(
@@ -356,17 +378,7 @@ class DiffusionTransformer(nn.Module):
         cross_attention_mode: bool = False,
         drop_path_rate: float = 0.0,  # drop skip connection path
         blocks_per_ckpt: Optional[int] = None,
-        use_efficient_implementation: bool = False,
     ) -> None:
-        """
-        Args:
-            c_a (int): single embedding dimension.
-            c_s (int): single embedding dimension.
-            c_z (int): pair embedding dimension.
-            n_blocks (int): number of blocks in DiffusionTransformer.
-            n_heads (int): number of heads in attention.
-            blocks_per_ckpt: number of DiffusionTransformer blocks in each activation checkpoint
-        """
         super(DiffusionTransformer, self).__init__()
         self.n_blocks = n_blocks
         self.n_heads = n_heads
@@ -388,7 +400,6 @@ class DiffusionTransformer(nn.Module):
                 c_z=c_z,
                 cross_attention_mode=cross_attention_mode,
                 drop_path_rate=drop_path_rates[i],
-                use_efficient_implementation=use_efficient_implementation,
             )
             self.blocks.append(block)
 
@@ -398,8 +409,8 @@ class DiffusionTransformer(nn.Module):
         n_keys: Optional[int] = None,
         inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
-        clear_cache_between_blocks: bool = False,
-    ):
+        enable_efficient_fusion: bool = False,
+    ) -> list[Callable]:
         blocks = [
             partial(
                 b,
@@ -407,16 +418,10 @@ class DiffusionTransformer(nn.Module):
                 n_keys=n_keys,
                 inplace_safe=inplace_safe,
                 chunk_size=chunk_size,
+                enable_efficient_fusion=enable_efficient_fusion,
             )
             for b in self.blocks
         ]
-
-        def clear_cache(b, *args, **kwargs):
-            torch.cuda.empty_cache()
-            return b(*args, **kwargs)
-
-        if clear_cache_between_blocks:
-            blocks = [partial(clear_cache, b) for b in blocks]
         return blocks
 
     def forward(
@@ -428,32 +433,30 @@ class DiffusionTransformer(nn.Module):
         n_keys: Optional[int] = None,
         inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
+        enable_efficient_fusion: bool = False,
     ) -> torch.Tensor:
         """
-        Args:
-            a (torch.Tensor): the single feature aggregate per-atom representation
-                [..., N, c_a]
-            s (torch.Tensor): single embedding
-                [..., N, c_s]
-            z (torch.Tensor): pair embedding
-                [..., N, N, c_z]
-            n_queries (int, optional): local window size of query tensor. If not None, will perform local attention. Defaults to None.
-            n_keys (int, optional): local window size of key tensor. Defaults to None.
+                Args:
+                    a (torch.Tensor): the single feature aggregate per-atom representation
+                        [..., N, c_a]
+                    s (torch.Tensor): single embedding
+                        [..., N, c_s]
+                    z (torch.Tensor): pair embedding
+                        [..., N, N, c_z]
+                    n_queries (int, optional): local window size of query tensor. If not None, will perform local attention. Defaults to None.
+                    n_keys (int, optional): local window size of key tensor. Defaults to None.
+        enable_efficient_fusion (bool): Whether to enable efficient fusion of bias calculation in attention to speed up. Defaults to False. (Alg 24)
 
-        Returns:
-            torch.Tensor: the output of DiffusionTransformer
-                [..., N, c_a]
+                Returns:
+                    torch.Tensor: the output of DiffusionTransformer
+                        [..., N, c_a]
         """
-        if z.shape[-2] > 2000 and (not self.training):
-            clear_cache_between_blocks = True
-        else:
-            clear_cache_between_blocks = False
         blocks = self._prep_blocks(
             n_queries=n_queries,
             n_keys=n_keys,
             inplace_safe=inplace_safe,
             chunk_size=chunk_size,
-            clear_cache_between_blocks=clear_cache_between_blocks,
+            enable_efficient_fusion=enable_efficient_fusion,
         )
         blocks_per_ckpt = self.blocks_per_ckpt
         if not torch.is_grad_enabled():
@@ -468,6 +471,17 @@ class DiffusionTransformer(nn.Module):
 class AtomTransformer(nn.Module):
     """
     Implements Algorithm 7 in AF3
+
+    Performs local transformer among atom embeddings, with bias predicted from atom pair embeddings
+
+    Args:
+        c_atom (int, optional): embedding dim for atom feature. Defaults to 128.
+        c_atompair (int, optional): embedding dim for atompair feature. Defaults to 16.
+        n_blocks (int, optional): number of block in AtomTransformer. Defaults to 3.
+        n_heads (int, optional): number of heads in attention. Defaults to 4.
+        n_queries (int, optional): local window size of query tensor. If not None, will perform local attention. Defaults to 32.
+        n_keys (int, optional): local window size of key tensor. Defaults to 128.
+        blocks_per_ckpt (int, optional): number of AtomTransformer/DiffusionTransformer blocks in each activation checkpoint. Defaults to None.
     """
 
     def __init__(
@@ -479,22 +493,7 @@ class AtomTransformer(nn.Module):
         n_queries: int = 32,
         n_keys: int = 128,
         blocks_per_ckpt: Optional[int] = None,
-        use_efficient_implementation: bool = False,
     ) -> None:
-        """Performs local transformer among atom embeddings, with bias predicted from atom pair embeddings
-
-        Args:
-            c_atom int: embedding dim for atom feature. Defaults to 128.
-            c_atompair int: embedding dim for atompair feature. Defaults to 16.
-            n_blocks (int, optional): number of block in AtomTransformer. Defaults to 3.
-            n_heads (int, optional): nubmer of heads in attention. Defaults to 4.
-            n_queries (int, optional): local window size of query tensor. If not None, will perform local attention. Defaults to 32.
-            n_keys (int, optional): local window size of key tensor. Defaults to 128.
-            blocks_per_ckpt: number of AtomTransformer/DiffusionTransformer blocks in each activation checkpoint
-                Size of each chunk. A higher value corresponds to fewer
-                checkpoints, and trades memory for speed. If None, no checkpointing
-                is performed.
-        """
         super(AtomTransformer, self).__init__()
         self.n_blocks = n_blocks
         self.n_heads = n_heads
@@ -510,7 +509,6 @@ class AtomTransformer(nn.Module):
             c_z=c_atompair,
             cross_attention_mode=True,
             blocks_per_ckpt=blocks_per_ckpt,
-            use_efficient_implementation=use_efficient_implementation,
         )
 
     def forward(
@@ -552,15 +550,15 @@ class AtomTransformer(nn.Module):
 class ConditionedTransitionBlock(nn.Module):
     """
     Implements Algorithm 25 in AF3
+
+    Args:
+        c_a (int): single embedding dim (single feature aggregated atom info).
+        c_s (int):  single embedding dim.
+        n (int, optional): channel scale factor. Defaults to 2.
+        biasinit (float, optional): bias initialization value. Defaults to -2.0.
     """
 
     def __init__(self, c_a: int, c_s: int, n: int = 2, biasinit: float = -2.0) -> None:
-        """
-        Args:
-            c_a (int, optional): single embedding dim (single feature aggregated atom info).
-            c_s (int, optional):  single embedding dim.
-            n (int, optional): channel scale factor. Defaults to 2.
-        """
         super(ConditionedTransitionBlock, self).__init__()
         self.c_a = c_a
         self.c_s = c_s
@@ -599,6 +597,19 @@ class ConditionedTransitionBlock(nn.Module):
 class AtomAttentionEncoder(nn.Module):
     """
     Implements Algorithm 5 in AF3
+
+    Args:
+        has_coords (bool): whether the module input will contains coordinates (r_l).
+        c_token (int): token embedding dim.
+        c_atom (int, optional): atom embedding dim. Defaults to 128.
+        c_atompair (int, optional): atompair embedding dim. Defaults to 16.
+        c_s (int, optional):  single embedding dim. Defaults to 384.
+        c_z (int, optional): pair embedding dim. Defaults to 128.
+        n_blocks (int, optional): number of blocks in AtomTransformer. Defaults to 3.
+        n_heads (int, optional): number of heads in AtomTransformer. Defaults to 4.
+        n_queries (int, optional): local window size of query tensor. Defaults to 32.
+        n_keys (int, optional): local window size of key tensor. Defaults to 128.
+        blocks_per_ckpt (int, optional): number of AtomAttentionEncoder/AtomTransformer blocks in each activation checkpoint. Defaults to None.
     """
 
     def __init__(
@@ -614,23 +625,7 @@ class AtomAttentionEncoder(nn.Module):
         n_queries: int = 32,
         n_keys: int = 128,
         blocks_per_ckpt: Optional[int] = None,
-        use_efficient_implementation: bool = False,
     ) -> None:
-        """
-        Args:
-            has_coords (bool): whether the module input will contains coordinates (r_l).
-            c_token (int): token embedding dim.
-            c_atom (int, optional): atom embedding dim. Defaults to 128.
-            c_atompair (int, optional): atompair embedding dim. Defaults to 16.
-            c_s (int, optional):  single embedding dim. Defaults to 384.
-            c_z (int, optional): pair embedding dim. Defaults to 128.
-            n_blocks (int, optional): number of blocks in AtomTransformer. Defaults to 3.
-            n_heads (int, optionall): number of heads in AtomTransformer. Defaults to 4.
-            blocks_per_ckpt: number of AtomAttentionEncoder/AtomTransformer blocks in each activation checkpoint
-                Size of each chunk. A higher value corresponds to fewer
-                checkpoints, and trades memory for speed. If None, no checkpointing
-                is performed.
-        """
         super(AtomAttentionEncoder, self).__init__()
         self.has_coords = has_coords
         self.c_atom = c_atom
@@ -725,24 +720,130 @@ class AtomAttentionEncoder(nn.Module):
             n_queries=n_queries,
             n_keys=n_keys,
             blocks_per_ckpt=blocks_per_ckpt,
-            use_efficient_implementation=use_efficient_implementation,
         )
         self.linear_no_bias_q = LinearNoBias(
             in_features=self.c_atom, out_features=self.c_token
         )
 
+    def prepare_cache(
+        self,
+        ref_pos: torch.Tensor,
+        ref_charge: torch.Tensor,
+        ref_mask: torch.Tensor,
+        ref_element: torch.Tensor,
+        ref_atom_name_chars: torch.Tensor,
+        atom_to_token_idx: torch.Tensor,
+        d_lm: torch.Tensor,
+        v_lm: torch.Tensor,
+        pad_info: torch.Tensor,
+        r_l: Union[torch.Tensor, bool, None] = None,
+        z: torch.Tensor = None,
+        inplace_safe: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_shape = ref_pos.shape[:-2]
+        N_atom = ref_pos.shape[-2]
+        c_l = self.linear_no_bias_ref_pos(ref_pos) + self.linear_no_bias_ref_charge(
+            # use arcsinh for ref_charge
+            torch.arcsinh(ref_charge).reshape(*batch_shape, N_atom, 1)
+        )
+        if inplace_safe:
+            c_l += self.linear_no_bias_f(
+                torch.cat(
+                    [
+                        ref_mask.reshape(*batch_shape, N_atom, 1),
+                        ref_element.reshape(*batch_shape, N_atom, 128),
+                        ref_atom_name_chars.reshape(*batch_shape, N_atom, 4 * 64),
+                    ],
+                    dim=-1,
+                ).to(dtype=c_l.dtype)
+            )
+            c_l *= ref_mask.reshape(*batch_shape, N_atom, 1)
+        else:
+            c_l = c_l + self.linear_no_bias_f(
+                torch.cat(
+                    [
+                        ref_mask.reshape(*batch_shape, N_atom, 1),
+                        ref_element.reshape(*batch_shape, N_atom, 128),
+                        ref_atom_name_chars.reshape(*batch_shape, N_atom, 4 * 64),
+                    ],
+                    dim=-1,
+                ).to(dtype=c_l.dtype)
+            )
+            c_l = c_l * ref_mask.reshape(*batch_shape, N_atom, 1)
+
+        p_lm = (self.linear_no_bias_d(d_lm) * v_lm) * pad_info[
+            "mask_trunked"
+        ].unsqueeze(
+            dim=-1
+        )  # [..., n_blocks, n_queries, n_keys, C_atompair]
+
+        # Line5-Line6: Embed pairwise inverse squared distances, and the valid mask
+        if inplace_safe:
+            p_lm += (
+                self.linear_no_bias_invd(
+                    1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True))
+                )
+                * v_lm
+            )
+            p_lm += self.linear_no_bias_v(
+                v_lm.to(dtype=p_lm.dtype)
+            )  # not multipling v_lm
+        else:
+            p_lm = (
+                p_lm
+                + self.linear_no_bias_invd(
+                    1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True))
+                )
+                * v_lm
+            )
+            p_lm = p_lm + self.linear_no_bias_v(
+                v_lm.to(dtype=p_lm.dtype)
+            )  # not multipling v_lm
+
+        # Line7: Initialise the atom single representation as the single conditioning
+        # q_l = c_l.clone()
+
+        # If provided, add trunk embeddings and noisy positions
+        if r_l is not None:
+            p_lm = (
+                p_lm.unsqueeze(dim=-5)
+                + broadcast_token_to_local_atom_pair(
+                    z_token=self.linear_no_bias_z(self.layernorm_z(z)),
+                    atom_to_token_idx=atom_to_token_idx,
+                    n_queries=self.n_queries,
+                    n_keys=self.n_keys,
+                    compute_mask=False,
+                )[0]
+            )  # [..., N_sample, n_blocks, n_queries, n_keys, c_atompair]
+        return p_lm, c_l
+
     def forward(
         self,
-        input_feature_dict: dict[str, Union[torch.Tensor, int, float, dict]],
+        atom_to_token_idx: torch.Tensor,
+        ref_pos: torch.Tensor,
+        ref_charge: torch.Tensor,
+        ref_mask: torch.Tensor,
+        ref_atom_name_chars: torch.Tensor,
+        ref_element: torch.Tensor,
+        d_lm: torch.Tensor,
+        v_lm: torch.Tensor,
+        pad_info: torch.Tensor,
         r_l: torch.Tensor = None,
         s: torch.Tensor = None,
         z: torch.Tensor = None,
+        p_lm: torch.Tensor = None,
+        c_l: torch.Tensor = None,
         inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
-            input_feature_dict (dict[str, Union[torch.Tensor, int, float, dict]]): input meta feature dict
+            atom_to_token_idx (torch.Tensor): atom_to_token_idx
+            ref_pos (torch.Tensor): ref_pos
+            ref_charge (torch.Tensor): ref_charge
+            ref_mask (torch.Tensor): ref_mask
+            ref_atom_name_chars (torch.Tensor): ref_atom_name_chars
+            ref_element (torch.Tensor): ref_element
             r_l (torch.Tensor, optional): noisy position.
                 [..., N_sample, N_atom, 3] if has_coords else None.
             s (torch.Tensor, optional): single embedding.
@@ -768,94 +869,27 @@ class AtomAttentionEncoder(nn.Module):
             assert s is not None
             assert z is not None
 
-        atom_to_token_idx = input_feature_dict["atom_to_token_idx"]
-        # Create the atom single conditioning: Embed per-atom meta data
-        # [..., N_atom, C_atom]
-        batch_shape = input_feature_dict["ref_pos"].shape[:-2]
-        N_atom = input_feature_dict["ref_pos"].shape[-2]
-        c_l = self.linear_no_bias_ref_pos(
-            input_feature_dict["ref_pos"]
-        ) + self.linear_no_bias_ref_charge(
-            # use arcsinh for ref_charge
-            torch.arcsinh(input_feature_dict["ref_charge"]).reshape(
-                *batch_shape, N_atom, 1
+        if p_lm is None or c_l is None:
+            p_lm, c_l = self.prepare_cache(
+                ref_pos=ref_pos,
+                ref_charge=ref_charge,
+                ref_mask=ref_mask,
+                ref_atom_name_chars=ref_atom_name_chars,
+                ref_element=ref_element,
+                atom_to_token_idx=atom_to_token_idx,
+                d_lm=d_lm,
+                v_lm=v_lm,
+                pad_info=pad_info,
+                r_l=r_l,
+                z=z,
+                inplace_safe=inplace_safe,
             )
-        )
-        if inplace_safe:
-            c_l += self.linear_no_bias_f(
-                torch.cat(
-                    [
-                        input_feature_dict[name].reshape(
-                            *batch_shape, N_atom, self.input_feature[name]
-                        )
-                        for name in self.input_feature
-                    ],
-                    dim=-1,
-                ).to(dtype=c_l.dtype)
-            )
-            c_l *= input_feature_dict["ref_mask"].reshape(*batch_shape, N_atom, 1)
         else:
-            c_l = c_l + self.linear_no_bias_f(
-                torch.cat(
-                    [
-                        input_feature_dict[name].reshape(
-                            *batch_shape, N_atom, self.input_feature[name]
-                        )
-                        for name in self.input_feature
-                    ],
-                    dim=-1,
-                ).to(dtype=c_l.dtype)
-            )
-            c_l = c_l * input_feature_dict["ref_mask"].reshape(*batch_shape, N_atom, 1)
-
-        # Line2-Line4: Embed offsets between atom reference positions
-
-        # Prepare tensors in dense trunks for local operations
-        q_trunked_list, k_trunked_list, pad_info = rearrange_qk_to_dense_trunk(
-            q=[input_feature_dict["ref_pos"], input_feature_dict["ref_space_uid"]],
-            k=[input_feature_dict["ref_pos"], input_feature_dict["ref_space_uid"]],
-            dim_q=[-2, -1],
-            dim_k=[-2, -1],
-            n_queries=self.n_queries,
-            n_keys=self.n_keys,
-            compute_mask=True,
-        )
-
-        # Compute atom pair feature
-        d_lm = (
-            q_trunked_list[0][..., None, :] - k_trunked_list[0][..., None, :, :]
-        )  # [..., n_blocks, n_queries, n_keys, 3]
-        v_lm = (
-            q_trunked_list[1][..., None].int() == k_trunked_list[1][..., None, :].int()
-        ).unsqueeze(
-            dim=-1
-        )  # [..., n_blocks, n_queries, n_keys, 1]
-        p_lm = (self.linear_no_bias_d(d_lm) * v_lm) * pad_info[
-            "mask_trunked"
-        ].unsqueeze(
-            dim=-1
-        )  # [..., n_blocks, n_queries, n_keys, C_atompair]
-
-        # Line5-Line6: Embed pairwise inverse squared distances, and the valid mask
-        if inplace_safe:
-            p_lm += (
-                self.linear_no_bias_invd(1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True)))
-                * v_lm
-            )
-            p_lm += self.linear_no_bias_v(
-                v_lm.to(dtype=p_lm.dtype)
-            )  # not multipling v_lm
-        else:
-            p_lm = (
-                p_lm
-                + self.linear_no_bias_invd(
-                    1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True))
-                )
-                * v_lm
-            )
-            p_lm = p_lm + self.linear_no_bias_v(
-                v_lm.to(dtype=p_lm.dtype)
-            )  # not multipling v_lm
+            if inplace_safe:
+                p_lm_clone = p_lm.clone()
+                c_l_clone = c_l.clone()
+                p_lm = p_lm_clone
+                c_l = c_l_clone
 
         # Line7: Initialise the atom single representation as the single conditioning
         # q_l = c_l.clone()
@@ -863,25 +897,12 @@ class AtomAttentionEncoder(nn.Module):
         # If provided, add trunk embeddings and noisy positions
         n_token = None
         if r_l is not None:
-            N_sample = r_l.size(-3)
-
             # Broadcast the single and pair embedding from the trunk
             n_token = s.size(-2)
             c_l = c_l.unsqueeze(dim=-3) + broadcast_token_to_atom(
                 x_token=self.linear_no_bias_s(self.layernorm_s(s)),
                 atom_to_token_idx=atom_to_token_idx,
             )  # [..., N_sample, N_atom, c_atom]
-
-            p_lm = (
-                p_lm.unsqueeze(dim=-5)
-                + broadcast_token_to_local_atom_pair(
-                    z_token=self.linear_no_bias_z(self.layernorm_z(z)),
-                    atom_to_token_idx=atom_to_token_idx,
-                    n_queries=self.n_queries,
-                    n_keys=self.n_keys,
-                    compute_mask=False,
-                )[0]
-            )  # [..., N_sample, n_blocks, n_queries, n_keys, c_atompair]
 
             # Add the noisy positions
             # Different from paper!!
@@ -900,7 +921,7 @@ class AtomAttentionEncoder(nn.Module):
             compute_mask=False,
         )
         if inplace_safe:
-            p_lm += self.linear_no_bias_cl(F.relu(c_l_q[..., None, :]))
+            p_lm = p_lm + self.linear_no_bias_cl(F.relu(c_l_q[..., None, :]))
             p_lm += self.linear_no_bias_cm(F.relu(c_l_k[..., None, :, :]))
             p_lm += self.small_mlp(p_lm)
         else:
@@ -925,14 +946,22 @@ class AtomAttentionEncoder(nn.Module):
             n_token=n_token,
             reduce="mean",
         )  # [..., (N_sample), N_token, c_token]
-        if (not self.training) and (a.shape[-2] > 2000 or q_l.shape[-2] > 20000):
-            torch.cuda.empty_cache()
         return a, q_l, c_l, p_lm
 
 
 class AtomAttentionDecoder(nn.Module):
     """
     Implements Algorithm 6 in AF3
+
+    Args:
+        n_blocks (int, optional): number of blocks for AtomTransformer. Defaults to 3.
+        n_heads (int, optional): number of heads for AtomTransformer. Defaults to 4.
+        c_token (int, optional): feature channel of token (single a). Defaults to 384.
+        c_atom (int, optional): embedding dim for atom embedding. Defaults to 128.
+        c_atompair (int, optional): embedding dim for atom pair embedding. Defaults to 16.
+        n_queries (int, optional): local window size of query tensor. Defaults to 32.
+        n_keys (int, optional): local window size of key tensor. Defaults to 128.
+        blocks_per_ckpt (int, optional): number of AtomAttentionDecoder/AtomTransformer blocks in each activation checkpoint. Defaults to None.
     """
 
     def __init__(
@@ -945,20 +974,7 @@ class AtomAttentionDecoder(nn.Module):
         n_queries: int = 32,
         n_keys: int = 128,
         blocks_per_ckpt: Optional[int] = None,
-        use_efficient_implementation: bool = False,
     ) -> None:
-        """
-        Args:
-            n_blocks (int, optional): number of blocks for AtomTransformer. Defaults to 3.
-            n_heads (int, optional): number of heads for AtomTransformer. Defaults to 4.
-            c_token (int, optional): feature channel of token (single a). Defaults to 384.
-            c_atom (int, optional): embedding dim for atom embedding. Defaults to 128.
-            c_atompair (int, optional): embedding dim for atom pair embedding.
-            blocks_per_ckpt: number of AtomAttentionDecoder/AtomTransformer blocks in each activation checkpoint
-                Size of each chunk. A higher value corresponds to fewer
-                checkpoints, and trades memory for speed. If None, no checkpointing
-                is performed.
-        """
         super(AtomAttentionDecoder, self).__init__()
         self.n_blocks = n_blocks
         self.n_heads = n_heads
@@ -980,12 +996,11 @@ class AtomAttentionDecoder(nn.Module):
             n_queries=n_queries,
             n_keys=n_keys,
             blocks_per_ckpt=blocks_per_ckpt,
-            use_efficient_implementation=use_efficient_implementation,
         )
 
     def forward(
         self,
-        input_feature_dict: dict[str, Union[torch.Tensor, int, float, dict]],
+        atom_to_token_idx: torch.Tensor,
         a: torch.Tensor,
         q_skip: torch.Tensor,
         c_skip: torch.Tensor,
@@ -995,7 +1010,8 @@ class AtomAttentionDecoder(nn.Module):
     ) -> torch.Tensor:
         """
         Args:
-            input_feature_dict (dict[str, Union[torch.Tensor, int, float, dict]]): input meta feature dict
+            atom_to_token_idx (torch.Tensor): the atom to token index
+                [..., N_atom]
             a (torch.Tensor): the single feature aggregate per-atom representation
                 [..., N_token, c_token]
             q_skip (torch.Tensor): atom single embedding
@@ -1006,14 +1022,14 @@ class AtomAttentionDecoder(nn.Module):
                 [..., n_blocks, n_queries, n_keys, c_atompair]
 
         Returns:
-            torch.Tensor: the updated nosiy coordinates
+            torch.Tensor: the updated noisy coordinates
                 [..., N_atom, 3]
         """
         # Broadcast per-token activiations to per-atom activations and add the skip connection
         q = (
             broadcast_token_to_atom(
                 x_token=self.linear_no_bias_a(a),  # [..., N_token, c_atom]
-                atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
+                atom_to_token_idx=atom_to_token_idx,
             )  # [..., N_atom, c_atom]
             + q_skip
         )
