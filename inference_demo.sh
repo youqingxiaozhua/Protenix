@@ -16,18 +16,26 @@ export LAYERNORM_TYPE=fast_layernorm # fast_layernorm, torch
 # Kernel options:
 # - triangle_attention: supports 'triattention', 'cuequivariance', 'deepspeed', 'torch'
 # - triangle_multiplicative: supports 'cuequivariance'(default), 'torch'
+# export LAYERNORM_TYPE=fast_layernorm
+# export USE_DEEPSPEED_EVO_ATTENTION=false
+
+export LD_LIBRARY_PATH=/mnt/home/faxue/envs/py312/lib/python3.12/site-packages/torch/lib:$LD_LIBRARY_PATH
+
+export CUTLASS_PATH=/home/faxue/envs/libs/cutlass
+export LAYERNORM_TYPE=fast_layernorm
+export USE_DEEPSPEED_EVO_ATTENTION=true
 
 N_sample=5
 N_step=200
 N_cycle=10
 seed=101
 
-input_json_path="./examples/example.json"
+input_json_path="examples/test_1k.json"
 dump_dir="./output"
 model_name="protenix_base_default_v0.5.0"
 
-python3 runner/inference.py \
---model_name ${model_name} \
+PYTHONPATH=../:$PYTHONPATH \
+    /home/faxue/micromamba/envs/py312/bin/python runner/inference.py \
 --seeds ${seed} \
 --dump_dir ${dump_dir} \
 --input_json_path ${input_json_path} \
