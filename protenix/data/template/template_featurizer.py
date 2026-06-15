@@ -687,6 +687,7 @@ class InferenceTemplateFeaturizer:
 
         for eid, info in enumerate(bioassembly):
             seq, count, ctype, t_path = "", 0, LIGAND_CHAIN_TYPES, ""
+            af3_templates = []
 
             if "proteinChain" in info:
                 c = info["proteinChain"]
@@ -696,6 +697,7 @@ class InferenceTemplateFeaturizer:
                     PROTEIN_CHAIN,
                     c.get("templatesPath", ""),
                 )
+                af3_templates = c.get("templates", [])
             elif "rnaSequence" in info:
                 c = info["rnaSequence"]
                 seq, count, ctype = c["sequence"], c["count"], RNA_CHAIN
@@ -728,7 +730,51 @@ class InferenceTemplateFeaturizer:
                     max_template_date=None,
                 )
                 templates = result.features
-                logger.info(f"Found {len(templates)} templates for sequence {seq}")
+                logger.info(f"Found {len(templates)} templates from HHR/A3M for sequence {seq}")
+
+            if af3_templates and use_template and online_template_featurizer:
+                from protenix.data.template.template_parser import TemplateParser
+                hit_processor = online_template_featurizer._hit_processor
+                
+                for i_t, t_dict in enumerate(af3_templates):
+                    mmcif_str = t_dict.get("mmcif", "")
+                    if not mmcif_str and "mmcifPath" in t_dict:
+                        with open(t_dict["mmcifPath"], "r") as f:
+                            mmcif_str = f.read()
+                    
+                    if not mmcif_str:
+                        logger.warning(f"AF3 template {i_t}: no mmcif or mmcifPath provided, skipping")
+                        continue
+                            
+                    res = TemplateParser.parse.__wrapped__(file_id=f"af3_temp_{i_t}", mmcif_string=mmcif_str)
+                    if not res.mmcif_object:
+                        logger.warning(f"Failed to parse AF3 template {i_t}")
+                        continue
+                        
+                    # Assume first chain in the CIF is the template
+                    assert len(res.mmcif_object.chain_to_seqres) == 1, f"AF3 template mmCIF must contain exactly 1 protein chain, found {len(res.mmcif_object.chain_to_seqres)}."
+                    actual_chain_id = list(res.mmcif_object.chain_to_seqres.keys())[0]
+                    target_seq = res.mmcif_object.chain_to_seqres[actual_chain_id]
+                    
+                    full_mapping = {i: -1 for i in range(len(seq))}
+                    for q, t in zip(t_dict.get("queryIndices", []), t_dict.get("templateIndices", [])):
+                        full_mapping[q] = t
+                        
+                    feats, warn = hit_processor._extract_template_features(
+                        mmcif_obj=res.mmcif_object,
+                        pdb_id=f"af3_temp_{i_t}",
+                        mapping=full_mapping,
+                        template_seq=target_seq,
+                        query_seq=seq,
+                        chain_id=actual_chain_id,
+                        _zero_center=online_template_featurizer._zero_center_positions,
+                    )
+                    
+                    feats["template_sum_probs"] = [0.0]
+                    feats["template_release_date"] = np.array("2021-09-30".encode(), dtype=object)
+                    templates.append(feats)
+                
+                logger.info(f"Total {len(templates)} templates for sequence {seq} after adding AF3 templates")
 
             for i in range(count):
                 aid = curr_asym_id + i

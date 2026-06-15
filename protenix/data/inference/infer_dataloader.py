@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import logging
 import os
@@ -67,6 +68,93 @@ def get_inference_dataloader(configs: Any) -> DataLoader:
     return dataloader
 
 
+def _convert_af3_json_to_protenix(inputs: Any) -> list[dict]:
+    """Converts AF3 JSON (dict or list of dicts) to Protenix JSON format."""
+    if isinstance(inputs, dict):
+        inputs = [inputs]
+        
+    protenix_inputs = []
+    for item in inputs:
+        # Strict detection: ensure AF3 keys exist and Protenix keys do not
+        is_af3 = item.get("dialect") == "alphafold3"
+        if not is_af3 and "sequences" in item:
+            has_af3_key = any(
+                k in ["protein", "rna", "dna", "ligand", "ion"]
+                for seq in item.get("sequences", [])
+                for k in seq.keys()
+            )
+            has_prot_key = any(
+                k in ["proteinChain", "rnaSequence", "dnaSequence"]
+                for seq in item.get("sequences", [])
+                for k in seq.keys()
+            )
+            is_af3 = has_af3_key and not has_prot_key
+
+        if is_af3:
+            p_item = {"name": item.get("name", "af3_system"), "covalent_bonds": item.get("covalent_bonds", [])}
+            p_sequences = []
+            
+            af3_to_prot_keys = {
+                "protein": "proteinChain",
+                "rna": "rnaSequence",
+                "dna": "dnaSequence",
+                "ligand": "ligand",
+                "ion": "ion"
+            }
+            
+            # Map chain ID -> (entity_idx, copy_idx) for bondedAtomPairs
+            chain_id_to_entity_copy = {}
+            
+            for idx, seq_dict in enumerate(item.get("sequences", [])):
+                entity_idx = str(idx + 1)
+                for k, v in seq_dict.items():
+                    prot_k = af3_to_prot_keys.get(k, k)
+                    if isinstance(v, dict):
+                        v = copy.deepcopy(v)  # Prevent mutating raw_data
+                        
+                        # Handle id and count
+                        id_val = v.get("id")
+                        if isinstance(id_val, str):
+                            v["id"] = [id_val]
+                            v.setdefault("count", 1)
+                            chain_id_to_entity_copy[id_val] = (entity_idx, 1)
+                        elif isinstance(id_val, list):
+                            v.setdefault("count", len(id_val))
+                            for copy_idx, chain_id in enumerate(id_val):
+                                chain_id_to_entity_copy[chain_id] = (entity_idx, copy_idx + 1)
+                        else:
+                            v.setdefault("count", 1)
+
+                        if prot_k == "ligand" and "smiles" in v:
+                            v["ligand"] = v.pop("smiles")
+                            
+                    p_sequences.append({prot_k: v})
+                    
+            p_item["sequences"] = p_sequences
+            
+            # Convert bondedAtomPairs to covalent_bonds
+            if "bondedAtomPairs" in item:
+                covalent_bonds = p_item["covalent_bonds"]
+                for pair in item["bondedAtomPairs"]:
+                    if len(pair) == 2:
+                        c1, res1, name1 = pair[0]
+                        c2, res2, name2 = pair[1]
+                        if c1 in chain_id_to_entity_copy and c2 in chain_id_to_entity_copy:
+                            ent1, copy1 = chain_id_to_entity_copy[c1]
+                            ent2, copy2 = chain_id_to_entity_copy[c2]
+                            covalent_bonds.append({
+                                "entity1": str(ent1), "copy1": copy1, "position1": str(res1), "atom1": name1,
+                                "entity2": str(ent2), "copy2": copy2, "position2": str(res2), "atom2": name2
+                            })
+                p_item["covalent_bonds"] = covalent_bonds
+
+            protenix_inputs.append(p_item)
+        else:
+            protenix_inputs.append(item)
+            
+    return protenix_inputs
+
+
 class InferenceDataset(Dataset):
     def __init__(
         self,
@@ -82,6 +170,9 @@ class InferenceDataset(Dataset):
         self.use_template = configs.get("use_template", True)
         with open(self.input_json_path, "r") as f:
             self.inputs = json.load(f)
+            
+        self.inputs = _convert_af3_json_to_protenix(self.inputs)
+        
         json_task_name = os.path.basename(self.input_json_path).split(".")[0]
         if self.use_template:
             template_mmcif_dir = configs.data.template.prot_template_mmcif_dir
