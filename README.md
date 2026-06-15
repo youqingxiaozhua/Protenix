@@ -46,6 +46,7 @@ Protenix is built for high-accuracy structure prediction. It serves as an initia
 
 ## Fork Changes
 
+- Added AlphaFold 3 JSON input support to `protenix pred`. Pass the AF3 JSON file with `-i`. To use protein templates supplied in the input, enable `--use_template true`.
 - Fixed PoseBusters confidence ranking for cropped complexes with nonconsecutive chain IDs. The chain of interest now uses the same index in the pairwise ipTM and van der Waals clash matrices.
 
 ## 🚀 Getting Started

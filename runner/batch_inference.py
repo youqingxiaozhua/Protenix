@@ -27,6 +27,8 @@ import click
 import tqdm
 from Bio import SeqIO
 
+from protenix.data.inference.infer_dataloader import _convert_af3_json_to_protenix
+
 from configs.configs_base import configs as configs_base
 from configs.configs_data import data_configs
 from configs.configs_inference import inference_configs
@@ -535,8 +537,21 @@ def inference_jsons(
         use_tfg_guidance=use_tfg_guidance,
     )
     configs = runner.configs
+
     for _, infer_json in enumerate(tqdm.tqdm(infer_jsons)):
         try:
+            with open(infer_json, "r") as f:
+                raw_data = json.load(f)
+            converted_data = _convert_af3_json_to_protenix(raw_data)
+            if converted_data != raw_data:
+                os.makedirs(out_dir, exist_ok=True)
+                tmp_json = os.path.join(
+                    out_dir, f"converted_{os.path.basename(infer_json)}"
+                )
+                with open(tmp_json, "w") as f:
+                    json.dump(converted_data, f, indent=4)
+                infer_json = tmp_json
+
             configs["input_json_path"] = preprocess_input(
                 infer_json,
                 out_dir=out_dir,

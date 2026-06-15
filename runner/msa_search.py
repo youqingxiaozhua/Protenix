@@ -41,7 +41,14 @@ def need_msa_search(json_data: dict) -> bool:
             paired_msa_path = protein_chain.get("pairedMsaPath")
             unpaired_msa_path = protein_chain.get("unpairedMsaPath")
 
-            if paired_msa_path is None and unpaired_msa_path is None:
+            paired_msa = protein_chain.get("pairedMsa")
+            unpaired_msa = protein_chain.get("unpairedMsa")
+            if (
+                paired_msa_path is None
+                and unpaired_msa_path is None
+                and paired_msa is None
+                and unpaired_msa is None
+            ):
                 need_msa = True
             else:
                 if paired_msa_path is not None and not os.path.exists(paired_msa_path):
