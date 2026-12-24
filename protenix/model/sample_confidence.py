@@ -171,8 +171,17 @@ def _compute_full_data_and_summary(
         token_idx = atom_to_token_idx[interested_atom_mask[0].bool()].long()
         asym_ids = token_asym_id[token_idx]
         assert len(torch.unique(asym_ids)) == 1
-        interested_asym_id = asym_ids[0].item()
-        N_chains = token_asym_id.max().long().item() + 1
+        # The chain-based tensors below are indexed by contiguous chain indices
+        # 0..N_chains-1 (see the remapping in `calculate_chain_based_ptm` and in
+        # `Clash`), while `token_asym_id` may have gaps after cropping. Map the
+        # raw asym_id onto the same contiguous index instead of using it directly.
+        unique_asym_ids = torch.unique(token_asym_id.long())
+        N_chains = len(unique_asym_ids)
+        interested_asym_id = int(
+            torch.searchsorted(unique_asym_ids, asym_ids[0].long())
+        )
+        assert unique_asym_ids[interested_asym_id] == asym_ids[0]
+        assert summary_confidence["chain_pair_iptm_global"].shape[-1] == N_chains
         pb_ranking_score = summary_confidence["chain_pair_iptm_global"][
             :, interested_asym_id, torch.arange(N_chains) != interested_asym_id
         ]  # [N_s, N_chain - 1]
@@ -188,6 +197,8 @@ def _compute_full_data_and_summary(
                 threshold=configs.metrics.clash.vdw_clash_threshold,
             )
             N_sample = atom_coordinate.shape[0]
+            # `vdw_clash` is likewise indexed by contiguous chain indices.
+            assert vdw_clash.shape[1] == N_chains
             vdw_clash_per_sample_flag = (
                 vdw_clash[:, interested_asym_id, :].reshape(N_sample, -1).max(dim=-1)[0]
             )
