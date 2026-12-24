@@ -17,11 +17,15 @@ export PYTHONPATH="${PYTHONPATH}:$(pwd)"
 # Kernel options:
 # - triangle_attention: supports 'triattention', 'cuequivariance', 'deepspeed', 'torch'
 # - triangle_multiplicative: supports 'cuequivariance', 'torch'
+# export LAYERNORM_TYPE=fast_layernorm
+# export USE_DEEPSPEED_EVO_ATTENTION=true
 
 # Specify your data root directory by uncommenting the following line.
 # export PROTENIX_ROOT_DIR="/modify/to/your/data_root_dir"
 
-python3 ./runner/train.py \
+PYTHON_BIN="/home/faxue/micromamba/envs/py312/bin/python"
+
+${PYTHON_BIN} ./runner/train.py \
 --run_name protenix_train \
 --model_name "protenix_base_default_v1.0.0" \
 --seed 42 \
@@ -45,3 +49,6 @@ python3 ./runner/train.py \
 --data.train_sets weightedPDB_before2109_wopb_nometalc_0925 \
 --data.test_sets recentPDB_1536_sample384_0925,posebusters_0925 \
 --data.posebusters_0925.base_info.max_n_token 768
+
+# Optional: resume from a local checkpoint for debugging.
+# --load_checkpoint_path data/protenix/output/protenix_fastLNAttn_20250224_113814/checkpoints/5199.pt

@@ -19,6 +19,13 @@ from pathlib import Path
 from protenix.config.extend_types import ListValue, RequiredValue
 
 PROTENIX_ROOT_DIR = os.environ.get("PROTENIX_ROOT_DIR", str(Path.home()))
+CODE_DIRECTORY = Path(__file__).resolve().parent.parent
+
+DEFAULT_CHECKPOINT_DIR = os.path.join(PROTENIX_ROOT_DIR, "checkpoint")
+LOCAL_CHECKPOINT_DIR = CODE_DIRECTORY / "release_data" / "checkpoint"
+if (not os.path.exists(DEFAULT_CHECKPOINT_DIR)) and LOCAL_CHECKPOINT_DIR.exists():
+    DEFAULT_CHECKPOINT_DIR = str(LOCAL_CHECKPOINT_DIR)
+
 inference_configs = {
     "model_name": "protenix_base_default_v1.0.0",  # inference model selection
     "seeds": ListValue([101]),
@@ -26,7 +33,7 @@ inference_configs = {
     "need_atom_confidence": False,
     "sorted_by_ranking_score": True,
     "input_json_path": RequiredValue(str),
-    "load_checkpoint_dir": os.path.join(PROTENIX_ROOT_DIR, "checkpoint"),
+    "load_checkpoint_dir": DEFAULT_CHECKPOINT_DIR,
     "num_workers": 0,
     "use_msa": True,
     "enable_tf32": True,

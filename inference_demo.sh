@@ -12,42 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# ==============================================================================
-# Protenix Model Inference Test Script
-#
-# Purpose:
-#   This script provides usage examples for running inference with various
-#   Protenix model versions and configurations.
-#
-# Arguments Summary (for 'protenix pred' or 'runner/inference.py'):
-#   -i, --input (str):       [Required] Input JSON file or directory.
-#   -o, --out_dir (str):     [Default: ./output] Output directory for results.
-#   -s, --seeds (str):       [Default: 101] Inference seeds (e.g., "101,102").
-#   -c, --cycle (int):       [Default: 10] Number of Pairformer cycles.
-#   -p, --step (int):        [Default: 200] Number of diffusion steps.
-#   -e, --sample (int):      [Default: 5] Samples per seed.
-#   -d, --dtype (str):       [Default: bf16] Inference data type (bf16, fp32).
-#   -n, --model_name (str):  [Default: protenix_base_default_v1.0.0] Model name.
-#                            NOTE: protenix_base_default_v1.0.0 is the RECOMMENDED default.
-#   --use_msa (bool):        Whether to use protein MSA features.
-#   --use_default_params:    Auto-load recommended defaults for the model.
-#   --trimul_kernel (str):   Triangle multiplicative kernel ('cuequivariance', 'torch').
-#   --triatt_kernel (str):   Triangle attention kernel ('triattention', 'cuequivariance', etc.).
-#   --use_template (bool):   Enable template features (v1.0.0+ only).
-#   --use_rna_msa (bool):    Enable RNA MSA features (v1.0.0+ only).
-#   --use_seeds_in_json:     Prioritize seeds defined in the input JSON.
-#   --use_tfg_guidance (bool): Use Training-Free Guidance (TFG) for inference.
-#
-# Available Models (Ref: configs/configs_model_type.py, docs/supported_models.md):
-#   * protenix_base_default_v1.0.0:    [DEFAULT] Advanced model supporting Template & RNA MSA (Training Data Cutoff: 2021-09-30).
-#   1. protenix_base_20250630_v1.0.0:  Latest model for practical scenarios (Training Data Cutoff: 2025-06-30).
-#   2. protenix_base_default_v0.5.0:   Standard base model (Training Data Cutoff: 2021-09-30).
-#   3. protenix_base_constraint_v0.5.0: Base model with constraint support (Training Data Cutoff: 2021-09-30).
-#   4. protenix_mini_esm_v0.5.0:       Lightweight ESM-only model (no MSA) (Training Data Cutoff: 2021-09-30).
-#   5. protenix_mini_ism_v0.5.0:       Lightweight ISM-only model (no MSA) (Training Data Cutoff: 2021-09-30).
-#   6. protenix_mini_default_v0.5.0:   Standard lightweight model (Training Data Cutoff: 2021-09-30).
-#   7. protenix_tiny_default_v0.5.0:   Ultra-lightweight model (Training Data Cutoff: 2021-09-30).
-# ==============================================================================
+export LAYERNORM_TYPE=fast_layernorm # fast_layernorm, torch
+# Kernel options:
+# - triangle_attention: supports 'triattention', 'cuequivariance', 'deepspeed', 'torch'
+# - triangle_multiplicative: supports 'cuequivariance'(default), 'torch'
+# export LAYERNORM_TYPE=fast_layernorm
+# export USE_DEEPSPEED_EVO_ATTENTION=false
+
+export LD_LIBRARY_PATH=/mnt/home/faxue/envs/py312/lib/python3.12/site-packages/torch/lib:$LD_LIBRARY_PATH
+
+export CUTLASS_PATH=/home/faxue/envs/libs/cutlass
+export LAYERNORM_TYPE=fast_layernorm
+export USE_DEEPSPEED_EVO_ATTENTION=true
+PYTHON_BIN="/home/faxue/micromamba/envs/py312/bin/python"
 
 # ------------------------------------------------------------------------------
 # Section 1: Running via Protenix CLI (protenix pred)
@@ -185,7 +162,7 @@ input_json_path="./examples/examples_with_template/example_9fm7.json"
 dump_dir="./test_outputs/sh/output_m_9fm7"
 model_name="protenix_base_default_v1.0.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -207,7 +184,7 @@ input_json_path="./examples/input.json"
 dump_dir="./test_outputs/sh/output_base_20250630"
 model_name="protenix_base_20250630_v1.0.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -228,7 +205,7 @@ input_json_path="./examples/example.json"
 dump_dir="./test_outputs/sh/output_base"
 model_name="protenix_base_default_v0.5.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -248,7 +225,7 @@ input_json_path="./examples/example.json"
 dump_dir="./test_outputs/sh/output_mini_esm"
 model_name="protenix_mini_esm_v0.5.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -268,7 +245,7 @@ input_json_path="./examples/example.json"
 dump_dir="./test_outputs/sh/output_mini_ism"
 model_name="protenix_mini_ism_v0.5.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -288,7 +265,7 @@ input_json_path="./examples/example_constraint_msa.json"
 dump_dir="./test_outputs/sh/output_constraint"
 model_name="protenix_base_constraint_v0.5.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -308,7 +285,7 @@ input_json_path="./examples/example.json"
 dump_dir="./test_outputs/sh/output_mini"
 model_name="protenix_mini_default_v0.5.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -328,7 +305,7 @@ input_json_path="./examples/example.json"
 dump_dir="./test_outputs/sh/output_tiny"
 model_name="protenix_tiny_default_v0.5.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -348,7 +325,7 @@ input_json_path="./examples/input.json"
 dump_dir="./test_outputs/sh/output_tfg"
 model_name="protenix_base_default_v1.0.0"
 
-python3 runner/inference.py \
+${PYTHON_BIN} runner/inference.py \
     --model_name ${model_name} \
     --seeds ${seed} \
     --dump_dir ${dump_dir} \
@@ -359,7 +336,6 @@ python3 runner/inference.py \
     --sample_diffusion.guidance.enable true
 
 echo "All inference tests completed."
-
 
 # The following is a demo to use DDP for inference
 # torchrun \

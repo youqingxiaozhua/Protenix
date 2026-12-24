@@ -20,6 +20,17 @@ from pathlib import Path
 from protenix.config.extend_types import GlobalConfigValue, ListValue
 
 PROTENIX_ROOT_DIR = os.environ.get("PROTENIX_ROOT_DIR", str(Path.home()))
+CODE_DIRECTORY = Path(__file__).resolve().parent.parent
+RELEASE_DATA_CACHE_DIR = CODE_DIRECTORY / "release_data" / "ccd_cache"
+
+
+def _use_local_release_data_if_missing(default_path: Path, *candidates: Path) -> str:
+    if default_path.exists():
+        return str(default_path)
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return str(default_path)
 
 default_test_configs = {
     "sampler_configs": {
@@ -124,6 +135,20 @@ default_weighted_pdb_configs = {
     },
 }
 
+CCD_COMPONENTS_FILE = _use_local_release_data_if_missing(
+    Path(PROTENIX_ROOT_DIR) / "common" / "components.cif",
+    RELEASE_DATA_CACHE_DIR / "components.cif",
+    RELEASE_DATA_CACHE_DIR / "components.v20240608.cif",
+)
+CCD_COMPONENTS_RDKIT_MOL_FILE = _use_local_release_data_if_missing(
+    Path(PROTENIX_ROOT_DIR) / "common" / "components.cif.rdkit_mol.pkl",
+    RELEASE_DATA_CACHE_DIR / "components.cif.rdkit_mol.pkl",
+    RELEASE_DATA_CACHE_DIR / "components.v20240608.cif.rdkit_mol.pkl",
+)
+PDB_CLUSTER_FILE = _use_local_release_data_if_missing(
+    Path(PROTENIX_ROOT_DIR) / "common" / "clusters-by-entity-40.txt",
+    RELEASE_DATA_CACHE_DIR / "clusters-by-entity-40.txt",
+)
 
 data_configs = {
     "num_dl_workers": 16,
@@ -295,14 +320,10 @@ data_configs = {
         ),
         "kalign_binary_path": "/usr/bin/kalign",  # apt-get install kalign
     },
-    "ccd_components_file": os.path.join(PROTENIX_ROOT_DIR, "common/components.cif"),
-    "ccd_components_rdkit_mol_file": os.path.join(
-        PROTENIX_ROOT_DIR, "common/components.cif.rdkit_mol.pkl"
-    ),
+    "ccd_components_file": CCD_COMPONENTS_FILE,
+    "ccd_components_rdkit_mol_file": CCD_COMPONENTS_RDKIT_MOL_FILE,
     "obsolete_release_data_csv": os.path.join(
         PROTENIX_ROOT_DIR, "common/obsolete_release_date.csv"
     ),
-    "pdb_cluster_file": os.path.join(
-        PROTENIX_ROOT_DIR, "common/clusters-by-entity-40.txt"
-    ),
+    "pdb_cluster_file": PDB_CLUSTER_FILE,
 }
