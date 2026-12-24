@@ -44,6 +44,10 @@ Protenix is built for high-accuracy structure prediction. It serves as an initia
 
 
 
+## Fork Changes
+
+- Fixed PoseBusters confidence ranking for cropped complexes with nonconsecutive chain IDs. The chain of interest now uses the same index in the pairwise ipTM and van der Waals clash matrices.
+
 ## 🚀 Getting Started
 
 ### 🛠 Quick Installation
